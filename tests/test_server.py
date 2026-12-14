@@ -1,0 +1,165 @@
+import copy
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.parse import urlsplit
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server as application  # noqa: E402
+
+
+class OnboardingHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        application.DATA_DIR = Path(self.temp.name)
+        application.DATA_FILE = Path(self.temp.name) / "state.json"
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), application.Handler)
+        application.PORT = self.httpd.server_address[1]
+        application.state = {
+            "config": copy.deepcopy(application.DEFAULT_CONFIG),
+            "students": [], "notifications": [], "eventKeys": {},
+            "virtualNow": "2026-12-14T06:00:00.000Z", "schemaVersion": 1,
+        }
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+        self.temp.cleanup()
+
+    def request(self, method, path, data=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=3)
+        body = json.dumps(data).encode("utf-8") if data is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        payload = response.read()
+        result = json.loads(payload) if "application/json" in response.getheader("Content-Type", "") else payload
+        status = response.status
+        connection.close()
+        return status, result
+
+    def create_payment(self, payment_id="pay-unique-1"):
+        return self.request("POST", "/api/payment", {
+            "paymentId": payment_id, "name": "Test Student", "parentName": "Test Parent",
+            "parentEmail": "parent@example.com", "parentPhone": "+91 98765 43210",
+            "studentPhone": "+91 98765 43211", "cro": "Maya Sharma",
+        })
+
+    def test_payment_and_trial_are_idempotent_and_share_the_pipeline(self):
+        status, first = self.create_payment()
+        self.assertEqual(status, 201)
+        self.assertEqual(first["student"]["stage"], "parent_form")
+        self.assertEqual(len(first["state"]["notifications"]), 3)
+        status, repeated = self.create_payment()
+        self.assertEqual(status, 200)
+        self.assertTrue(repeated["duplicate"])
+        self.assertEqual(len(repeated["state"]["students"]), 1)
+
+        trial = {"idempotencyKey": "trial-click-1", "name": "Trial Student", "parentName": "Trial Parent", "parentEmail": "trial@example.com", "parentPhone": "+91 99999 11111"}
+        self.assertEqual(self.request("POST", "/api/trial", trial)[0], 201)
+        self.assertEqual(self.request("POST", "/api/trial", trial)[0], 200)
+        self.assertEqual(len(self.request("GET", "/api/state")[1]["students"]), 2)
+
+    def test_parent_form_app_link_and_first_login_complete_the_flow(self):
+        _, created = self.create_payment()
+        student = created["state"]["students"][0]
+        token = urlsplit(student["parentLink"]).query.split("=", 1)[1]
+        status, details = self.request("GET", f"/api/parent/{token}")
+        self.assertEqual(status, 200)
+        self.assertEqual(details["studentName"], "Test Student")
+        self.assertEqual(self.request("GET", f"/api/parent/{token[:-1]}x")[0], 404)
+
+        status, result = self.request("POST", f"/api/parent/{token}", {
+            "parentName": "Updated Parent", "parentPhone": "+91 98765 43210",
+            "parentEmail": "updated@example.com", "studentPhone": "+91 90000 00000",
+        })
+        self.assertEqual(status, 200)
+        state = self.request("GET", "/api/state")[1]
+        student = state["students"][0]
+        self.assertEqual(student["stage"], "app_activation")
+        app_token = urlsplit(student["appLink"]).query.split("=", 1)[1]
+        activation_messages = [n for n in state["notifications"] if n["type"] == "App download link"]
+        self.assertEqual({n["recipient"] for n in activation_messages}, {"+91 98765 43210", "+91 90000 00000"})
+        self.assertEqual(self.request("POST", f"/api/activate/{app_token}")[0], 200)
+        state = self.request("GET", "/api/state")[1]
+        self.assertEqual(state["students"][0]["stage"], "active")
+        self.assertIsNotNone(state["students"][0]["firstLoginAt"])
+        self.assertEqual(self.request("POST", f"/api/activate/{app_token}")[0], 404)
+        self.assertTrue(any(n["type"] == "First login complete (CRO)" for n in state["notifications"]))
+
+    def test_secure_parent_link_expires(self):
+        _, created = self.create_payment()
+        student = created["state"]["students"][0]
+        token = urlsplit(student["parentLink"]).query.split("=", 1)[1]
+        application.state["virtualNow"] = application.plus_hours(student["parentTokenExpiresAt"], 0.001)
+        self.assertEqual(self.request("GET", f"/api/parent/{token}")[0], 404)
+
+    def test_quiet_hours_defer_due_reminders_until_8am_ist(self):
+        application.state["virtualNow"] = "2026-12-14T16:30:00.000Z"  # 10:00 PM IST
+        _, created = self.create_payment()
+        student_id = created["student"]["id"]
+        _, deferred = self.request("POST", "/api/clock/advance", {"hours": 5})
+        student = next(item for item in deferred["students"] if item["id"] == student_id)
+        self.assertEqual(student["nextReminderAt"], "2026-12-15T02:30:00.000Z")  # 8:00 AM IST
+        reminders = [n for n in deferred["notifications"] if n["type"].startswith("Reminder")]
+        self.assertEqual(reminders, [])
+        _, sent = self.request("POST", "/api/clock/advance", {"hours": 5})
+        student = next(item for item in sent["students"] if item["id"] == student_id)
+        self.assertEqual(student["reminderCount"], 1)
+        reminder = next(n for n in sent["notifications"] if n["type"].startswith("Reminder"))
+        self.assertEqual(reminder["createdAt"], "2026-12-15T02:30:00.000Z")
+
+    def test_escalation_pause_resume_and_channel_retry_are_visible(self):
+        self.request("PUT", "/api/config", {
+            "maxReminders": 1, "reminderIntervalHours": 2, "quietStartHour": 9, "quietEndHour": 19,
+            "outages": {"sms": True}, "templates": {"parentInvite": "Hi {{studentName}}: {{link}}"},
+        })
+        _, created = self.create_payment()
+        student_id = created["student"]["id"]
+        state = self.request("GET", "/api/state")[1]
+        self.assertEqual(state["config"]["reminderIntervalHours"], 2)
+        invite = next(n for n in state["notifications"] if n["type"] == "Parent onboarding link" and n["channel"] == "Email")
+        self.assertIn("Hi Test Student:", invite["body"])
+        self.assertTrue(any(n["status"] == "failed" and n["channel"] == "SMS" for n in state["notifications"]))
+        self.assertTrue(any(n["fallbackFor"] for n in state["notifications"] if n.get("fallbackFor")))
+        _, paused = self.request("POST", f"/api/students/{student_id}/pause", {})
+        self.assertTrue(paused["students"][0]["paused"])
+        _, resumed = self.request("POST", f"/api/students/{student_id}/pause", {})
+        self.assertFalse(resumed["students"][0]["paused"])
+
+        application.state["virtualNow"] = "2026-12-14T06:00:00.000Z"  # noon IST
+        _, advanced = self.request("POST", "/api/clock/advance", {"hours": 5})
+        student = next(item for item in advanced["students"] if item["id"] == student_id)
+        self.assertTrue(student["attention"])
+        self.assertIsNone(student["nextReminderAt"])
+        self.assertTrue(any(n["type"] == "Escalated to CRO" for n in advanced["notifications"]))
+
+        failed = next(n for n in advanced["notifications"] if n["status"] == "failed")
+        self.request("PUT", "/api/config", {"outages": {"sms": False}})
+        _, retried = self.request("POST", f"/api/notifications/{failed['id']}/retry", {})
+        retry = next(n for n in retried["notifications"] if n["id"] == failed["id"])
+        self.assertEqual(retry["status"], "delivered")
+        self.assertEqual(retry["attempts"], 2)
+
+    def test_state_survives_reload_and_static_app_is_served(self):
+        self.create_payment()
+        application.save_state(application.state)
+        restored = application.load_state()
+        self.assertEqual(len(restored["students"]), 1)
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="app"', page)
+        self.assertEqual(self.request("GET", "/app.js")[0], 200)
+        self.assertEqual(self.request("GET", "/styles.css")[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
