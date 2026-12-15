@@ -9,7 +9,7 @@ Target 10–15 minutes. Record the screen and explain the decisions in your own 
 3. Open **Student pipeline**, find the student and select **View**. Submit the parent form. Show the app link messages to the parent and student. Open the current step and select **Simulate install & first login**.
 4. Answer the adaptive questions. Choose No for competitive exams and show that the exam question is skipped. Finish the remaining questions. The portal now accepts study logs.
 5. Open **Learning & engagement**. Schedule a class or mentor session. In **Automation settings**, temporarily set study interval to 2 hours, parent delay to 1 hour and inactivity threshold to 4 hours. Advance two hours, then two more. Show study, session and CRO messages in the outbox. Record a study log to clear the pending study cycle.
-6. Show the editable question tree and reminder settings. Optionally simulate an SMS outage and inspect the failed attempt and parent email fallback.
+6. Show the editable question tree and reminder settings. Optionally simulate an SMS outage during parent form submission and inspect the failed app-link send and parent email fallback.
 
 ## Reasoning · about 5 minutes
 

@@ -147,6 +147,15 @@ class OnboardingHttpTests(unittest.TestCase):
         reminder = next(n for n in sent["notifications"] if n["type"].startswith("Reminder"))
         self.assertEqual(reminder["createdAt"], "2026-12-15T02:30:00.000Z")
 
+    def test_single_channel_parent_message_can_fall_back(self):
+        self.create_payment()
+        student = application.state["students"][0]
+        application.state["config"]["outages"]["sms"] = True
+        note = application.add_notification(application.state, student, "App download link", "SMS",
+                                            student["parentPhone"], "Install", "App link")
+        fallback = next(n for n in application.state["notifications"] if n.get("fallbackFor") == note["id"])
+        self.assertEqual((fallback["recipient"], fallback["status"]), (student["parentEmail"], "delivered"))
+
     def test_escalation_pause_resume_and_channel_retry_are_visible(self):
         self.request("PUT", "/api/config", {
             "maxReminders": 1, "reminderIntervalHours": 2, "quietStartHour": 9, "quietEndHour": 19,
@@ -159,7 +168,9 @@ class OnboardingHttpTests(unittest.TestCase):
         invite = next(n for n in state["notifications"] if n["type"] == "Parent onboarding link" and n["channel"] == "Email")
         self.assertIn("Hi Test Student:", invite["body"])
         self.assertTrue(any(n["status"] == "failed" and n["channel"] == "SMS" for n in state["notifications"]))
-        self.assertTrue(any(n["fallbackFor"] for n in state["notifications"] if n.get("fallbackFor")))
+        self.assertEqual(sum(n["recipient"] == "parent@example.com" and n["status"] == "delivered"
+                             for n in state["notifications"]), 1)
+        self.assertFalse(any(n.get("fallbackFor") for n in state["notifications"]))
         _, paused = self.request("POST", f"/api/students/{student_id}/pause", {})
         self.assertTrue(paused["students"][0]["paused"])
         _, resumed = self.request("POST", f"/api/students/{student_id}/pause", {})
@@ -177,7 +188,7 @@ class OnboardingHttpTests(unittest.TestCase):
         _, retried = self.request("POST", f"/api/notifications/{failed['id']}/retry", {})
         retry = next(n for n in retried["notifications"] if n["id"] == failed["id"])
         self.assertEqual(retry["status"], "delivered")
-        self.assertEqual(retry["attempts"], 2)
+        self.assertEqual(retry["attempts"], failed["attempts"] + 1)
 
     def test_state_survives_reload_and_static_app_is_served(self):
         self.create_payment()

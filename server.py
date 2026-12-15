@@ -222,9 +222,12 @@ def sync_clock() -> None:
 
 
 def notify_parent_and_cro(student: dict, kind: str, subject: str, body: str, at: str | None = None) -> None:
-    add_notification(state, student, kind, "SMS", student["parentPhone"], subject, body, at)
+    # When both parent channels are already scheduled, retry each independently.
+    # Falling back between them would deliver the same message twice.
+    paired = bool(student.get("parentEmail"))
+    add_notification(state, student, kind, "SMS", student["parentPhone"], subject, body, at, allow_fallback=not paired)
     if student.get("parentEmail"):
-        add_notification(state, student, kind, "Email", student["parentEmail"], subject, body, at)
+        add_notification(state, student, kind, "Email", student["parentEmail"], subject, body, at, allow_fallback=False)
     add_notification(state, student, f"{kind} (CRO)", "Email", student["cro"], subject, f"{body}\nStudent: {student['name']}", at)
 
 
@@ -246,8 +249,8 @@ def begin_onboarding(data: dict, source: str, event_key: str) -> tuple[dict, boo
     state["eventKeys"][event_key] = student["id"]
     link = parent_link(student)
     message = render_template("parentInvite", student, link=link)
-    add_notification(state, student, "Parent onboarding link", "SMS", student["parentPhone"], f"Complete {student['name']}'s onboarding form", message)
-    add_notification(state, student, "Parent onboarding link", "Email", student["parentEmail"], f"Complete {student['name']}'s onboarding form", f"This secure link expires in 7 days. {message}")
+    add_notification(state, student, "Parent onboarding link", "SMS", student["parentPhone"], f"Complete {student['name']}'s onboarding form", message, allow_fallback=False)
+    add_notification(state, student, "Parent onboarding link", "Email", student["parentEmail"], f"Complete {student['name']}'s onboarding form", f"This secure link expires in 7 days. {message}", allow_fallback=False)
     add_notification(state, student, "New student assigned", "Email", student["cro"], f"{student['name']} has entered onboarding", render_template("croAssigned", student, link=link))
     return student, False
 
