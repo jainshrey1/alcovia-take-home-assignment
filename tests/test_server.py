@@ -104,6 +104,34 @@ class OnboardingHttpTests(unittest.TestCase):
         application.state["virtualNow"] = application.plus_hours(student["parentTokenExpiresAt"], 0.001)
         self.assertEqual(self.request("GET", f"/api/parent/{token}")[0], 404)
 
+    def test_resend_renews_expired_link_and_rejects_wrong_stage(self):
+        _, created = self.create_payment()
+        student = created["state"]["students"][0]
+        old_token = urlsplit(student["parentLink"]).query.split("=", 1)[1]
+        application.state["virtualNow"] = application.plus_hours(student["parentTokenExpiresAt"], 1)
+        route = f"/api/students/{student['id']}/resend"
+        self.assertEqual(self.request("POST", route, {"step": "app_activation"})[0], 409)
+        status, updated = self.request("POST", route, {"step": "parent_form"})
+        self.assertEqual(status, 200)
+        new_token = urlsplit(updated["students"][0]["parentLink"]).query.split("=", 1)[1]
+        self.assertNotEqual(old_token, new_token)
+        self.assertEqual(self.request("GET", f"/api/parent/{old_token}")[0], 404)
+        self.assertEqual(self.request("GET", f"/api/parent/{new_token}")[0], 200)
+
+    def test_cro_and_student_failures_do_not_fall_back_to_parent(self):
+        _, created = self.create_payment()
+        student = application.state["students"][0]
+        application.state["config"]["outages"] = {"sms": True, "email": True}
+        # A CRO email failure with SMS available must not send to the parent.
+        application.state["config"]["outages"]["sms"] = False
+        note = application.add_notification(application.state, student, "CRO alert", "Email", student["cro"], "Alert", "Private")
+        self.assertEqual(note["status"], "failed")
+        self.assertFalse(any(n.get("fallbackFor") == note["id"] for n in application.state["notifications"]))
+        application.state["config"]["outages"] = {"sms": True, "email": False}
+        note = application.add_notification(application.state, student, "Student link", "SMS", student["studentPhone"], "Link", "Private")
+        self.assertEqual(note["status"], "failed")
+        self.assertFalse(any(n.get("fallbackFor") == note["id"] for n in application.state["notifications"]))
+
     def test_quiet_hours_defer_due_reminders_until_8am_ist(self):
         application.state["virtualNow"] = "2026-12-14T16:30:00.000Z"  # 10:00 PM IST
         _, created = self.create_payment()

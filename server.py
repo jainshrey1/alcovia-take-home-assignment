@@ -162,7 +162,12 @@ def deliver_notification(store: dict, student: dict, item: dict, at: str) -> Non
         return
     if item.get("allowFallback", True) and not item.get("fallbackAttempted"):
         fallback_channel = "SMS" if channel.lower() == "email" else "Email"
-        fallback_recipient = (student.get("parentPhone") or student.get("studentPhone")) if fallback_channel == "SMS" else (student.get("parentEmail") or student.get("cro"))
+        # Only use a verified alternate channel for the same recipient.
+        fallback_recipient = None
+        if channel.lower() == "email" and item["recipient"] == student.get("parentEmail"):
+            fallback_recipient = student.get("parentPhone")
+        elif channel.lower() == "sms" and item["recipient"] == student.get("parentPhone"):
+            fallback_recipient = student.get("parentEmail")
         if fallback_recipient and not store["config"]["outages"].get(fallback_channel.lower(), False):
             item["fallbackAttempted"] = True
             add_notification(store, student, f"{item['type']} (fallback)", fallback_channel, fallback_recipient, item["subject"], item["body"], at, fallback_for=item["id"], allow_fallback=False)
@@ -519,6 +524,12 @@ class Handler(BaseHTTPRequestHandler):
             if not student["paused"] and not student.get("attention") and student["stage"] != "active":
                 student["nextReminderAt"] = plus_hours(state["virtualNow"], state["config"]["reminderIntervalHours"])
         elif action == "resend":
+            if data.get("step") != student["stage"] or student["stage"] == "active":
+                return self.send_json(409, {"error": "Only the current incomplete step can be resent."})
+            token_prefix = "parent" if student["stage"] == "parent_form" else "app"
+            if parse_time(student[f"{token_prefix}TokenExpiresAt"]) <= parse_time(state["virtualNow"]):
+                student[f"{token_prefix}Token"] = new_token()
+                student[f"{token_prefix}TokenExpiresAt"] = plus_hours(state["virtualNow"], 168)
             if data.get("step") == "parent_form":
                 link = parent_link(student)
                 notify_parent_and_cro(student, "Manual resend: parent form", f"Complete {student['name']}'s onboarding form", render_template("parentInvite", student, link=link))
