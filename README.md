@@ -1,13 +1,13 @@
-# Alcovia onboarding engine
+# Alcovia onboarding and engagement
 
-Local demo for Stages 1–4: payment or trial trigger, secure parent form, IST reminders and CRO escalation, then app activation through first login. SMS and email are simulated in the notification outbox; no messages leave this machine.
+A local Python onboarding engine with an operations dashboard, adaptive student portal and simulated notification outbox. It covers Stages 1–6.
 
 ## Run
 
-Requires Python 3.10 or newer. From this folder run `python server.py`, then open [http://localhost:3000](http://localhost:3000). The backend uses only Python's standard library. Application data is saved to `data/state.json`; stopping and restarting the server preserves the pipeline and notification history. The initial workspace includes sample students. Use **Payment succeeded** or **Grant a trial** to add one.
+Requires Python 3.10+. From this folder run `python server.py` (Windows can use `py -3 server.py`), then open [http://localhost:3000](http://localhost:3000). No packages are required. Run tests with `python -m unittest discover -s tests -v`.
 
-The clock advances with real elapsed time, including across restarts. Use **Run clock** to advance it for a demo and observe reminders. Messages outside the delivery window queue until it opens; failed sends retry or use a fallback when available. Reminder interval, IST quiet hours, reminder limit, escalation, and simulated channel outages are configurable under **Automation settings**. Links open a local parent form or app activation page. Submitting the form sends a mocked app link; completing first login moves the student to Onboarded. Payment references are idempotent.
+For the demo, select **Set 6 PM IST**, create a payment, and advance four hours. The reminder waits until 8 AM. Advance ten more hours, open the parent form, submit it and simulate first login. Complete the adaptive questions, then open **Learning & engagement** to simulate sessions and activity. See [DEMO.md](DEMO.md) for the recording walkthrough.
 
-Run the HTTP integration checks with `python -m unittest discover -s tests -v`.
+## Assumptions
 
-Assumptions for this build: providers and app-install events are represented by a local outbox and explicit demo actions; secure onboarding tokens expire after seven days; three reminders are sent before the assigned CRO is alerted and automated reminders stop. External delivery credentials, production authentication, and Stages 5–6 are outside this demo.
+Payments, delivery and APK installation are simulated locally. The first-login action represents a verified app sign-in. Links expire after seven days. Three follow-ups precede CRO escalation. Question trees are versioned per session; engagement starts after adaptive onboarding. State persists in `data/state.json` using atomic replacement and a single-process lock. Set `PORT` or `ALCOVIA_DATA_DIR` to override defaults. The local admin is unauthenticated and intended for demonstration only. Production needs authenticated roles, signed webhooks, a transactional database and provider integrations.

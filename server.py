@@ -13,9 +13,10 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+import learning
 
 ROOT = Path(__file__).resolve().parent
-DATA_DIR = ROOT / "data"
+DATA_DIR = Path(os.environ.get("ALCOVIA_DATA_DIR", ROOT / "data")).resolve()
 DATA_FILE = DATA_DIR / "state.json"
 PORT = int(os.environ.get("PORT", "3000"))
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -29,12 +30,18 @@ DEFAULT_CONFIG = {
     "maxReminders": 3,
     "escalationLabel": "Escalate to CRO and stop automated reminders",
     "outages": {"sms": False, "email": False, "whatsapp": False},
+    "questionTree": learning.DEFAULT_TREE,
+    "engagement": {"studyHours": 24, "parentDelayHours": 12, "inactivityHours": 72},
     "templates": {
         "parentInvite": "Hi {{parentName}}, complete {{studentName}}’s secure Alcovia onboarding form: {{link}}",
         "parentReminder": "Reminder {{reminder}}: please complete {{studentName}}’s Alcovia {{step}}: {{link}}",
         "croAssigned": "{{studentName}} has entered onboarding. Parent form link sent to {{parentName}}.",
         "appLink": "{{studentName}} is ready for Alcovia. Install the app and complete first login: {{link}}",
         "firstLogin": "{{studentName}} has installed the app and completed first login.",
+        "studyNudge": "Hi {{studentName}}, your study log is due. Please submit it in Alcovia.",
+        "parentStudyNudge": "Hi {{parentName}}, please help {{studentName}} submit their study log.",
+        "sessionMissed": "{{studentName}} has a missed {{step}} session. Please check the schedule.",
+        "inactivity": "{{studentName}} has had no recorded activity. Please follow up with the family.",
     },
 }
 
@@ -105,6 +112,7 @@ def load_state() -> dict:
     loaded["config"] = {**DEFAULT_CONFIG, **loaded.get("config", {})}
     loaded["config"]["outages"] = {**DEFAULT_CONFIG["outages"], **loaded["config"].get("outages", {})}
     loaded["config"]["templates"] = {**DEFAULT_CONFIG["templates"], **loaded["config"].get("templates", {})}
+    loaded["config"]["engagement"] = {**DEFAULT_CONFIG["engagement"], **loaded["config"].get("engagement", {})}
     loaded.setdefault("students", [])
     loaded.setdefault("notifications", [])
     loaded.setdefault("eventKeys", {})
@@ -153,11 +161,12 @@ def add_notification(store: dict, student: dict, kind: str, channel: str, recipi
 def deliver_notification(store: dict, student: dict, item: dict, at: str) -> None:
     channel = item["channel"]
     down = store["config"]["outages"].get(channel.lower(), False)
+    invalid = channel.lower() in ("sms", "whatsapp") and not valid_phone(item["recipient"])
     item["attempts"] += 1
-    item["status"] = "failed" if down else "delivered"
-    item["error"] = f"{channel} provider is in simulated outage" if down else None
+    item["status"] = "failed" if down or invalid else "delivered"
+    item["error"] = "Invalid phone number" if invalid else f"{channel} provider is in simulated outage" if down else None
     item.pop("retryAt", None)
-    if not down:
+    if not down and not invalid:
         item["deliveredAt"] = at
         return
     if item.get("allowFallback", True) and not item.get("fallbackAttempted"):
@@ -172,7 +181,7 @@ def deliver_notification(store: dict, student: dict, item: dict, at: str) -> Non
             item["fallbackAttempted"] = True
             add_notification(store, student, f"{item['type']} (fallback)", fallback_channel, fallback_recipient, item["subject"], item["body"], at, fallback_for=item["id"], allow_fallback=False)
             return
-    if item["attempts"] < 3 and not item.get("fallbackAttempted"):
+    if not invalid and item["attempts"] < 3 and not item.get("fallbackAttempted"):
         delay = 5 / 60 if item["attempts"] == 1 else 30 / 60
         item["retryAt"] = next_allowed_at(plus_hours(at, delay), store["config"])
 
@@ -184,14 +193,15 @@ def process_outbox(live: bool = False) -> bool:
         due = item.get("scheduledAt") if item["status"] == "queued" else item.get("retryAt") if item["status"] == "failed" else None
         if not due or parse_time(due) > now:
             continue
+        student = next((s for s in state["students"] if s["id"] == item["studentId"]), None)
+        if not student or student.get("paused"):
+            continue
         # A restarted worker sends in the next allowed window, never during quiet hours.
         delivery = next_allowed_at(state["virtualNow"] if live else due, state["config"])
         if parse_time(delivery) > now:
             item["scheduledAt" if item["status"] == "queued" else "retryAt"] = delivery
         else:
-            student = next((s for s in state["students"] if s["id"] == item["studentId"]), None)
-            if student:
-                deliver_notification(state, student, item, delivery)
+            deliver_notification(state, student, item, delivery)
         changed = True
     return changed
 
@@ -205,6 +215,7 @@ def sync_clock() -> None:
     state["virtualNow"] = plus_hours(state["virtualNow"], elapsed / 3600)
     state["clockUpdatedAt"] = wall
     changed = process_reminders(live=True)
+    changed = process_engagement() or changed
     changed = process_outbox(live=True) or changed
     if changed:
         save_state(state)
@@ -290,22 +301,125 @@ def process_reminders(live: bool = False) -> bool:
     return changed
 
 
+def start_learning(student: dict) -> None:
+    if not student.get("learning"):
+        student["learning"] = {
+            "tree": json.loads(json.dumps(state["config"]["questionTree"])),
+            "answers": {}, "completedAt": None,
+        }
+    if not student.get("learningToken") or parse_time(student["learningTokenExpiresAt"]) <= parse_time(state["virtualNow"]):
+        student["learningToken"] = new_token()
+        student["learningTokenExpiresAt"] = plus_hours(state["virtualNow"], 168)
+
+
+def start_engagement(student: dict) -> None:
+    if not student.get("engagement"):
+        now = state["virtualNow"]
+        student["engagement"] = {"lastActivityAt": now, "lastStudyAt": now, "sessions": [],
+                                "studyCycle": None, "inactivityAlertAt": None, "history": []}
+
+
+def cancel_engagement_notices(student: dict, kinds: tuple) -> None:
+    for note in state["notifications"]:
+        if note["studentId"] == student["id"] and any(note["type"] in (kind, kind + " (fallback)") for kind in kinds) and note["status"] in ("queued", "failed"):
+            note["status"] = "cancelled"
+            note["error"] = "Activity completed before delivery."
+            note.pop("retryAt", None)
+
+
+def record_activity(student: dict, event: str) -> None:
+    e = student["engagement"]
+    now = state["virtualNow"]
+    e["lastActivityAt"] = now
+    e["inactivityAlertAt"] = None
+    cancel_engagement_notices(student, ("Inactivity escalation (CRO)",))
+    if event == "study":
+        e["lastStudyAt"] = now
+        e["studyCycle"] = None
+        cancel_engagement_notices(student, ("Study log due", "Study log overdue (parent)"))
+    e["history"].append({"at": now, "event": "Study log submitted" if event == "study" else "Activity recorded"})
+
+
+def engagement_notice(student: dict, kind: str, recipient: str, template: str, **extra) -> dict:
+    body = render_template(template, student, **extra)
+    return add_notification(state, student, kind, "SMS" if recipient != "cro" else "Email",
+                            student.get("studentPhone", "") if recipient == "student" else
+                            student["parentPhone"] if recipient == "parent" else student["cro"],
+                            kind, body)
+
+
+def notify_engagement(student: dict, kind: str, template: str, recipients: tuple, **extra) -> None:
+    for recipient in recipients:
+        if recipient == "student" and not student.get("studentPhone"):
+            recipient = "parent"
+        engagement_notice(student, kind, recipient, template, **extra)
+
+
+def process_engagement() -> bool:
+    changed = False
+    now = state["virtualNow"]
+    config = state["config"]["engagement"]
+    for student in state["students"]:
+        e = student.get("engagement")
+        if not e or student.get("paused") or student["stage"] != "active":
+            continue
+        cycle = e.get("studyCycle")
+        if not cycle and parse_time(plus_hours(e["lastStudyAt"], config["studyHours"])) <= parse_time(now):
+            recipient = "student" if student.get("studentPhone") else "parent"
+            note = engagement_notice(student, "Study log due", recipient, "studyNudge" if recipient == "student" else "parentStudyNudge")
+            e["studyCycle"] = {"studentAt": note["scheduledAt"], "parentSent": recipient == "parent"}
+            cycle = e["studyCycle"]
+            e["history"].append({"at": now, "event": "Study log nudge"})
+            changed = True
+        if cycle and not cycle["parentSent"] and parse_time(plus_hours(cycle["studentAt"], config["parentDelayHours"])) <= parse_time(now):
+            engagement_notice(student, "Study log overdue (parent)", "parent", "parentStudyNudge")
+            cycle["parentSent"] = True
+            e["history"].append({"at": now, "event": "Parent study log nudge"})
+            changed = True
+        for session in e["sessions"]:
+            if session["status"] == "pending" and parse_time(session["dueAt"]) <= parse_time(now):
+                session["status"] = "missed"
+                recipients = ("student", "parent", "cro") if student.get("studentPhone") else ("parent", "cro")
+                for recipient in recipients:
+                    note = engagement_notice(student, "Missed session", recipient, "sessionMissed", step=session["type"])
+                    note["sessionId"] = session["id"]
+                e["history"].append({"at": now, "event": f"Missed {session['type']} session"})
+                changed = True
+        alert_anchor = e.get("inactivityAlertAt") or e["lastActivityAt"]
+        if parse_time(plus_hours(alert_anchor, config["inactivityHours"])) <= parse_time(now):
+            engagement_notice(student, "Inactivity escalation (CRO)", "cro", "inactivity")
+            e["inactivityAlertAt"] = now
+            e["history"].append({"at": now, "event": "Inactivity escalated to CRO"})
+            changed = True
+    return changed
+
+
 def public_state() -> dict:
     students = []
     for student in state["students"]:
-        safe = {key: value for key, value in student.items() if key not in {"parentToken", "appToken"}}
+        safe = {key: value for key, value in student.items() if key not in {"parentToken", "appToken", "learningToken", "learning"}}
         safe["parentLink"] = parent_link(student)
         safe["appLink"] = app_link(student)
+        if student.get("learningToken"):
+            safe["learningLink"] = f"http://localhost:{PORT}/?learn={student['learningToken']}"
+            safe["learningComplete"] = bool(student.get("learning", {}).get("completedAt"))
         students.append(safe)
     return {"config": state["config"], "students": students, "notifications": state["notifications"], "virtualNow": state["virtualNow"]}
 
 
 def student_by_token(field: str, token: str) -> dict | None:
+    if not token:
+        return None
     return next((student for student in state["students"] if secrets.compare_digest(str(student.get(field, "")), str(token or ""))), None)
 
 
 def valid_email(value: object) -> bool:
     return bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", str(value or "")))
+
+
+def valid_phone(value: object) -> bool:
+    text = str(value or "").strip()
+    return bool(re.fullmatch(r"\+?[0-9 ()-]+", text) and 8 <= len(re.sub(r"\D", "", text)) <= 15)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -314,8 +428,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format: str, *args: object) -> None:
         # Tokens appear in portal API paths; never write them to logs.
         route = urlsplit(self.path).path
-        if route.startswith(("/api/parent/", "/api/activate/")):
-            route = route.rsplit("/", 1)[0] + "/[redacted]"
+        if route.startswith(("/api/parent/", "/api/activate/", "/api/learn/")):
+            route = "/".join(route.split("/")[:3]) + "/[redacted]"
         print(f"[{self.log_date_time_string()}] {self.command} {route}")
 
     def valid_request(self, mutation: bool = False) -> bool:
@@ -375,6 +489,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not student or parse_time(student["appTokenExpiresAt"]) < parse_time(state["virtualNow"]) or student["stage"] != "app_activation":
                     return self.send_json(404, {"error": "This app link is invalid, expired, or already completed."})
                 return self.send_json(200, {"studentName": student["name"]})
+            if route.startswith("/api/learn/"):
+                return self.learning_request(route.split("/")[3])
         return self.serve_static(route)
 
     def do_POST(self) -> None:
@@ -399,6 +515,18 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "Advance time by a positive number of hours."})
                     state["virtualNow"] = plus_hours(state["virtualNow"], hours)
                     process_reminders()
+                    process_engagement()
+                    process_outbox()
+                    save_state(state)
+                    return self.send_json(200, public_state())
+                if route == "/api/clock/prepare-demo":
+                    local = parse_time(state["virtualNow"]).astimezone(IST)
+                    target = local.replace(hour=18, minute=0, second=0, microsecond=0)
+                    if target <= local:
+                        target += timedelta(days=1)
+                    state["virtualNow"] = target.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    process_reminders()
+                    process_engagement()
                     process_outbox()
                     save_state(state)
                     return self.send_json(200, public_state())
@@ -408,6 +536,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.submit_parent(route.rsplit("/", 1)[-1], data)
                 if route.startswith("/api/activate/"):
                     return self.complete_login(route.rsplit("/", 1)[-1])
+                if route.startswith("/api/learn/"):
+                    parts = route.strip("/").split("/")
+                    return self.learning_request(parts[2], data, activity=len(parts) == 4 and parts[3] == "activity")
                 if route.startswith("/api/students/"):
                     return self.student_action(route, data)
                 if route.startswith("/api/notifications/") and route.endswith("/retry"):
@@ -432,6 +563,15 @@ class Handler(BaseHTTPRequestHandler):
                 config = {**state["config"], **data}
                 config["outages"] = {**state["config"]["outages"], **(data.get("outages") or {})}
                 config["templates"] = {**state["config"]["templates"], **(data.get("templates") or {})}
+                config["engagement"] = {**state["config"]["engagement"], **(data.get("engagement") or {})}
+                try:
+                    learning.validate_tree(config["questionTree"])
+                    for key in ("studyHours", "parentDelayHours", "inactivityHours"):
+                        config["engagement"][key] = int(config["engagement"][key])
+                        if not 1 <= config["engagement"][key] <= 720:
+                            raise ValueError("Engagement thresholds must be between 1 and 720 hours.")
+                except (TypeError, ValueError) as error:
+                    return self.send_json(400, {"error": str(error)})
                 try:
                     config["reminderIntervalHours"] = int(config["reminderIntervalHours"])
                     config["maxReminders"] = int(config["maxReminders"])
@@ -459,6 +599,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": f"{field} is required."})
         if not valid_email(data["parentEmail"]):
             return self.send_json(400, {"error": "Enter a valid parent email."})
+        if not valid_phone(data["parentPhone"]) or (data.get("studentPhone") and not valid_phone(data["studentPhone"])):
+            return self.send_json(400, {"error": "Enter valid phone numbers with 8–15 digits."})
         if source == "Payment":
             payment_id = str(data.get("paymentId", "")).strip()
             if not payment_id:
@@ -476,7 +618,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": "This onboarding link is invalid, expired, or already completed."})
         email = str(data.get("parentEmail") or student["parentEmail"]).strip()
         phone = str(data.get("parentPhone", ""))
-        if not str(data.get("parentName", "")).strip() or not re.fullmatch(r"\+?[0-9 ()-]{8,20}", phone) or not valid_email(email):
+        if not str(data.get("parentName", "")).strip() or not valid_phone(phone) or not valid_email(email) or (data.get("studentPhone") and not valid_phone(data["studentPhone"])):
             return self.send_json(400, {"error": "Enter a parent name, valid phone number, and email address."})
         student["parentName"] = str(data["parentName"]).strip()
         student["parentPhone"] = phone.strip()
@@ -507,9 +649,35 @@ class Handler(BaseHTTPRequestHandler):
         student["firstLoginAt"] = state["virtualNow"]
         student["nextReminderAt"] = None
         student["attention"] = False
+        start_learning(student)
         notify_parent_and_cro(student, "First login complete", f"{student['name']} is onboarded", render_template("firstLogin", student))
         save_state(state)
-        return self.send_json(200, {"ok": True, "studentName": student["name"]})
+        return self.send_json(200, {"ok": True, "studentName": student["name"], "learningLink": f"/?learn={student['learningToken']}"})
+
+    def learning_request(self, token: str, data: dict | None = None, activity: bool = False) -> None:
+        student = student_by_token("learningToken", token)
+        if not student or student["stage"] != "active" or parse_time(student["learningTokenExpiresAt"]) <= parse_time(state["virtualNow"]):
+            return self.send_json(404, {"error": "This learning link is invalid or expired. Ask your CRO for a new link."})
+        session = student["learning"]
+        if data is not None:
+            if activity:
+                if not session["completedAt"]:
+                    return self.send_json(409, {"error": "Complete onboarding questions first."})
+                if data.get("event") not in ("study", "activity"):
+                    return self.send_json(400, {"error": "Choose study or activity."})
+                record_activity(student, data["event"])
+            else:
+                try:
+                    question = learning.answer_question(session, data.get("questionId"), data.get("answer"))
+                except ValueError as error:
+                    return self.send_json(409, {"error": str(error)})
+                if question is None:
+                    session["completedAt"] = state["virtualNow"]
+                    start_engagement(student)
+            save_state(state)
+        question = learning.next_question(session["tree"], session["answers"])
+        return self.send_json(200, {"studentName": student["name"], "question": question,
+                                   "completed": bool(session["completedAt"]), "answers": session["answers"]})
 
     def student_action(self, route: str, data: dict) -> None:
         parts = route.strip("/").split("/")
@@ -519,7 +687,41 @@ class Handler(BaseHTTPRequestHandler):
         student = next((item for item in state["students"] if item["id"] == student_id), None)
         if not student:
             return self.send_json(404, {"error": "Student not found."})
-        if action == "pause":
+        if action == "learning":
+            if student["stage"] != "active":
+                return self.send_json(409, {"error": "First login must be completed first."})
+            start_learning(student)
+        elif action == "engagement":
+            if not student.get("engagement"):
+                return self.send_json(409, {"error": "Complete adaptive onboarding first."})
+            event = data.get("event")
+            if event in ("study", "activity"):
+                record_activity(student, event)
+            elif event == "session_add":
+                kind = data.get("type")
+                try:
+                    hours = float(data.get("hours", 0))
+                except (TypeError, ValueError):
+                    hours = 0
+                if kind not in ("class", "mentor") or not 0 < hours <= 720:
+                    return self.send_json(400, {"error": "Choose class or mentor and a due time within 720 hours."})
+                student["engagement"]["sessions"].append({"id": make_id("session"), "type": kind,
+                    "dueAt": plus_hours(state["virtualNow"], hours), "status": "pending"})
+            elif event == "session_complete":
+                session = next((s for s in student["engagement"]["sessions"] if s["id"] == data.get("sessionId")), None)
+                if not session or session["status"] == "completed":
+                    return self.send_json(409, {"error": "Session is missing or already completed."})
+                session["status"] = "completed"
+                related = {n["id"] for n in state["notifications"] if n.get("sessionId") == session["id"]}
+                for note in state["notifications"]:
+                    if (note.get("sessionId") == session["id"] or note.get("fallbackFor") in related) and note["status"] in ("queued", "failed"):
+                        note["status"] = "cancelled"
+                        note["error"] = "Session completed before delivery."
+                        note.pop("retryAt", None)
+                record_activity(student, "activity")
+            else:
+                return self.send_json(400, {"error": "Unknown engagement event."})
+        elif action == "pause":
             student["paused"] = not student.get("paused", False)
             if not student["paused"] and not student.get("attention") and student["stage"] != "active":
                 student["nextReminderAt"] = plus_hours(state["virtualNow"], state["config"]["reminderIntervalHours"])
@@ -569,7 +771,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, public_state())
 
     def serve_static(self, route: str) -> None:
-        assets = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/styles.css": "styles.css"}
+        assets = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/operations.js": "operations.js", "/styles.css": "styles.css"}
         if route not in assets:
             return self.send_json(404, {"error": "Not found."})
         relative = assets[route]

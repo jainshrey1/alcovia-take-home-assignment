@@ -207,6 +207,77 @@ class OnboardingHttpTests(unittest.TestCase):
         self.assertTrue(all(n["status"] == "delivered" for n in advanced["notifications"]))
         self.assertTrue(all(n["deliveredAt"] == "2026-12-15T02:30:00.000Z" for n in advanced["notifications"]))
 
+    def finish_learning(self):
+        application.state["virtualNow"] = "2026-12-14T06:00:00.000Z"
+        _, created = self.create_payment()
+        student = created["state"]["students"][0]
+        parent = urlsplit(student["parentLink"]).query.split("=", 1)[1]
+        self.assertEqual(self.request("POST", f"/api/parent/{parent}", {
+            "parentName": "Parent", "parentPhone": student["parentPhone"],
+            "parentEmail": student["parentEmail"], "studentPhone": student["studentPhone"],
+        })[0], 200)
+        student = self.request("GET", "/api/state")[1]["students"][0]
+        activation = urlsplit(student["appLink"]).query.split("=", 1)[1]
+        status, result = self.request("POST", f"/api/activate/{activation}")
+        self.assertEqual(status, 200)
+        token = result["learningLink"].split("=", 1)[1]
+        for question, answer in (("exam", "No"), ("focus", "Studies"), ("study_goal", "1 hour")):
+            status, result = self.request("POST", f"/api/learn/{token}", {"questionId": question, "answer": answer})
+            self.assertEqual(status, 200)
+        self.assertTrue(result["completed"])
+        return student["id"], token
+
+    def test_adaptive_branches_reject_skips_and_pin_tree(self):
+        _, created = self.create_payment()
+        student = created["state"]["students"][0]
+        parent = urlsplit(student["parentLink"]).query.split("=", 1)[1]
+        self.request("POST", f"/api/parent/{parent}", {
+            "parentName": "Parent", "parentPhone": student["parentPhone"], "parentEmail": student["parentEmail"],
+        })
+        student = self.request("GET", "/api/state")[1]["students"][0]
+        app = urlsplit(student["appLink"]).query.split("=", 1)[1]
+        token = self.request("POST", f"/api/activate/{app}")[1]["learningLink"].split("=", 1)[1]
+        tree = [{"id": "new", "text": "New question", "options": ["A", "B"], "when": {}}]
+        self.assertEqual(self.request("PUT", "/api/config", {"questionTree": tree})[0], 200)
+        self.assertEqual(self.request("GET", f"/api/learn/{token}")[1]["question"]["id"], "exam")
+        self.assertEqual(self.request("POST", f"/api/learn/{token}", {"questionId": "exam_name", "answer": "JEE"})[0], 409)
+        result = self.request("POST", f"/api/learn/{token}", {"questionId": "exam", "answer": "No"})[1]
+        self.assertEqual(result["question"]["id"], "focus")
+        self.assertEqual(self.request("POST", f"/api/learn/{token}", {"questionId": "focus", "answer": "Invalid"})[0], 409)
+        bad = [{"id": "q", "text": "Question", "options": ["A", "B"], "when": {"later": "A"}}]
+        self.assertEqual(self.request("PUT", "/api/config", {"questionTree": bad})[0], 400)
+
+    def test_engagement_nudges_sessions_escalation_and_deduplication(self):
+        student_id, token = self.finish_learning()
+        self.request("PUT", "/api/config", {"engagement": {"studyHours": 4, "parentDelayHours": 2, "inactivityHours": 8}})
+        route = f"/api/students/{student_id}/engagement"
+        self.assertEqual(self.request("POST", route, {"event": "session_add", "type": "mentor", "hours": 2})[0], 200)
+        _, state = self.request("POST", "/api/clock/advance", {"hours": 4})
+        self.assertEqual(sum(n["type"] == "Missed session" for n in state["notifications"]), 3)
+        self.assertEqual(sum(n["type"] == "Study log due" for n in state["notifications"]), 1)
+        _, state = self.request("POST", "/api/clock/advance", {"hours": 4})
+        self.assertEqual(sum(n["type"] == "Study log overdue (parent)" for n in state["notifications"]), 1)
+        self.assertEqual(sum(n["type"] == "Inactivity escalation (CRO)" for n in state["notifications"]), 1)
+        self.request("GET", "/api/state")
+        _, state = self.request("GET", "/api/state")
+        self.assertEqual(sum(n["type"] == "Missed session" for n in state["notifications"]), 3)
+        self.assertEqual(self.request("POST", f"/api/learn/{token}/activity", {"event": "study"})[0], 200)
+        self.assertIsNone(application.state["students"][0]["engagement"]["studyCycle"])
+
+    def test_engagement_quiet_hours_and_pause(self):
+        student_id, _ = self.finish_learning()
+        self.request("PUT", "/api/config", {"engagement": {"studyHours": 4, "parentDelayHours": 2, "inactivityHours": 72}})
+        self.request("POST", f"/api/students/{student_id}/pause")
+        _, state = self.request("POST", "/api/clock/advance", {"hours": 12})
+        self.assertFalse(any(n["type"] == "Study log due" for n in state["notifications"]))
+        self.request("POST", f"/api/students/{student_id}/pause")
+        _, state = self.request("POST", "/api/clock/advance", {"hours": 1})
+        note = next(n for n in state["notifications"] if n["type"] == "Study log due")
+        self.assertEqual(note["status"], "queued")
+        self.assertEqual(note["scheduledAt"], "2026-12-15T02:30:00.000Z")
+        self.request("POST", f"/api/learn/{application.state['students'][0]['learningToken']}/activity", {"event": "study"})
+        self.assertEqual(next(n for n in application.state["notifications"] if n["id"] == note["id"])["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()
