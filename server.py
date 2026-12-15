@@ -20,6 +20,7 @@ DATA_FILE = DATA_DIR / "state.json"
 PORT = int(os.environ.get("PORT", "3000"))
 IST = timezone(timedelta(hours=5, minutes=30))
 LOCK = threading.RLock()
+LIVE_CLOCK = False
 
 DEFAULT_CONFIG = {
     "reminderIntervalHours": 4,
@@ -118,9 +119,6 @@ def save_state(state: dict) -> None:
     temporary.replace(DATA_FILE)
 
 
-state = load_state()
-
-
 def parent_link(student: dict) -> str:
     return f"http://localhost:{PORT}/?parent={student['parentToken']}"
 
@@ -136,22 +134,75 @@ def render_template(key: str, student: dict, **extra: object) -> str:
 
 
 def add_notification(store: dict, student: dict, kind: str, channel: str, recipient: str, subject: str, body: str, at: str | None = None, *, fallback_for: str | None = None, allow_fallback: bool = True) -> dict:
-    down = store["config"]["outages"].get(channel.lower(), False)
+    created = at or store["virtualNow"]
+    scheduled = next_allowed_at(created, store["config"])
     item = {
         "id": make_id("msg"), "studentId": student["id"], "studentName": student["name"], "type": kind,
         "channel": channel, "recipient": recipient, "subject": subject, "body": body,
-        "createdAt": at or store["virtualNow"], "status": "failed" if down else "delivered", "attempts": 1,
-        "error": f"{channel} provider is in simulated outage" if down else None,
+        "createdAt": created, "scheduledAt": scheduled, "status": "queued", "attempts": 0, "error": None,
+        "allowFallback": allow_fallback,
     }
     if fallback_for:
         item["fallbackFor"] = fallback_for
     store["notifications"].insert(0, item)
-    if down and allow_fallback:
+    if parse_time(scheduled) <= parse_time(created):
+        deliver_notification(store, student, item, scheduled)
+    return item
+
+
+def deliver_notification(store: dict, student: dict, item: dict, at: str) -> None:
+    channel = item["channel"]
+    down = store["config"]["outages"].get(channel.lower(), False)
+    item["attempts"] += 1
+    item["status"] = "failed" if down else "delivered"
+    item["error"] = f"{channel} provider is in simulated outage" if down else None
+    item.pop("retryAt", None)
+    if not down:
+        item["deliveredAt"] = at
+        return
+    if item.get("allowFallback", True) and not item.get("fallbackAttempted"):
         fallback_channel = "SMS" if channel.lower() == "email" else "Email"
         fallback_recipient = (student.get("parentPhone") or student.get("studentPhone")) if fallback_channel == "SMS" else (student.get("parentEmail") or student.get("cro"))
         if fallback_recipient and not store["config"]["outages"].get(fallback_channel.lower(), False):
-            add_notification(store, student, f"{kind} (fallback)", fallback_channel, fallback_recipient, subject, body, at, fallback_for=item["id"], allow_fallback=False)
-    return item
+            item["fallbackAttempted"] = True
+            add_notification(store, student, f"{item['type']} (fallback)", fallback_channel, fallback_recipient, item["subject"], item["body"], at, fallback_for=item["id"], allow_fallback=False)
+            return
+    if item["attempts"] < 3 and not item.get("fallbackAttempted"):
+        delay = 5 / 60 if item["attempts"] == 1 else 30 / 60
+        item["retryAt"] = next_allowed_at(plus_hours(at, delay), store["config"])
+
+
+def process_outbox(live: bool = False) -> bool:
+    changed = False
+    now = parse_time(state["virtualNow"])
+    for item in list(state["notifications"]):
+        due = item.get("scheduledAt") if item["status"] == "queued" else item.get("retryAt") if item["status"] == "failed" else None
+        if not due or parse_time(due) > now:
+            continue
+        # A restarted worker sends in the next allowed window, never during quiet hours.
+        delivery = next_allowed_at(state["virtualNow"] if live else due, state["config"])
+        if parse_time(delivery) > now:
+            item["scheduledAt" if item["status"] == "queued" else "retryAt"] = delivery
+        else:
+            student = next((s for s in state["students"] if s["id"] == item["studentId"]), None)
+            if student:
+                deliver_notification(state, student, item, delivery)
+        changed = True
+    return changed
+
+
+def sync_clock() -> None:
+    if not LIVE_CLOCK:
+        return
+    wall = now_iso()
+    previous = state.get("clockUpdatedAt", wall)
+    elapsed = max(0, (parse_time(wall) - parse_time(previous)).total_seconds())
+    state["virtualNow"] = plus_hours(state["virtualNow"], elapsed / 3600)
+    state["clockUpdatedAt"] = wall
+    changed = process_reminders(live=True)
+    changed = process_outbox(live=True) or changed
+    if changed:
+        save_state(state)
 
 
 def notify_parent_and_cro(student: dict, kind: str, subject: str, body: str, at: str | None = None) -> None:
@@ -185,10 +236,11 @@ def begin_onboarding(data: dict, source: str, event_key: str) -> tuple[dict, boo
     return student, False
 
 
-def next_allowed_at(value: str) -> str:
+def next_allowed_at(value: str, config: dict | None = None) -> str:
     moment = parse_time(value).astimezone(IST)
-    start = state["config"]["quietStartHour"]
-    end = state["config"]["quietEndHour"]
+    config = config or state["config"]
+    start = config["quietStartHour"]
+    end = config["quietEndHour"]
     if start <= moment.hour < end:
         return value
     if moment.hour < start:
@@ -198,7 +250,7 @@ def next_allowed_at(value: str) -> str:
     return target.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def process_reminders() -> bool:
+def process_reminders(live: bool = False) -> bool:
     changed = False
     current = parse_time(state["virtualNow"])
     for student in state["students"]:
@@ -207,12 +259,16 @@ def process_reminders() -> bool:
         guard = 0
         while student.get("nextReminderAt") and parse_time(student["nextReminderAt"]) <= current and guard < 200:
             guard += 1
-            delivery = next_allowed_at(student["nextReminderAt"])
+            delivery = next_allowed_at(state["virtualNow"] if live else student["nextReminderAt"])
             if parse_time(delivery) > current:
                 student["nextReminderAt"] = delivery
                 changed = True
                 break
             step = "parent form" if student["stage"] == "parent_form" else "app activation"
+            token_prefix = "parent" if student["stage"] == "parent_form" else "app"
+            if parse_time(student[f"{token_prefix}TokenExpiresAt"]) <= parse_time(delivery):
+                student[f"{token_prefix}Token"] = new_token()
+                student[f"{token_prefix}TokenExpiresAt"] = plus_hours(delivery, 168)
             link = parent_link(student) if student["stage"] == "parent_form" else app_link(student)
             template = "parentReminder" if student["stage"] == "parent_form" else "appLink"
             body = render_template(template, student, link=link, step=step, reminder=student["reminderCount"] + 1)
@@ -251,7 +307,23 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "AlcoviaDemo/1.0"
 
     def log_message(self, _format: str, *args: object) -> None:
-        print(f"[{self.log_date_time_string()}] {_format % args}")
+        # Tokens appear in portal API paths; never write them to logs.
+        route = urlsplit(self.path).path
+        if route.startswith(("/api/parent/", "/api/activate/")):
+            route = route.rsplit("/", 1)[0] + "/[redacted]"
+        print(f"[{self.log_date_time_string()}] {self.command} {route}")
+
+    def valid_request(self, mutation: bool = False) -> bool:
+        host = self.headers.get("Host", "").lower()
+        port = self.server.server_address[1]
+        if host not in {f"localhost:{port}", f"127.0.0.1:{port}"}:
+            self.send_json(403, {"error": "Use the local application address."})
+            return False
+        origin = self.headers.get("Origin")
+        if mutation and (origin and origin.lower() != f"http://{host}" or self.headers.get_content_type() != "application/json"):
+            self.send_json(403, {"error": "A same-origin JSON request is required."})
+            return False
+        return True
 
     def send_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -259,6 +331,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -277,9 +350,12 @@ class Handler(BaseHTTPRequestHandler):
         return value
 
     def do_GET(self) -> None:
+        if not self.valid_request():
+            return
         parts = urlsplit(self.path)
         route = unquote(parts.path)
         with LOCK:
+            sync_clock()
             if route == "/api/state":
                 return self.send_json(200, public_state())
             if route.startswith("/api/parent/"):
@@ -297,11 +373,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.serve_static(route)
 
     def do_POST(self) -> None:
+        if not self.valid_request(mutation=True):
+            return
         parts = urlsplit(self.path)
         route = unquote(parts.path)
         try:
             data = self.read_json()
             with LOCK:
+                sync_clock()
                 if route == "/api/payment":
                     return self.create_student(data, "Payment")
                 if route == "/api/trial":
@@ -315,6 +394,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "Advance time by a positive number of hours."})
                     state["virtualNow"] = plus_hours(state["virtualNow"], hours)
                     process_reminders()
+                    process_outbox()
                     save_state(state)
                     return self.send_json(200, public_state())
                 if route == "/api/config":
@@ -335,12 +415,15 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404, {"error": "API route not found."})
 
     def do_PUT(self) -> None:
+        if not self.valid_request(mutation=True):
+            return
         route = unquote(urlsplit(self.path).path)
         if route != "/api/config":
             return self.send_json(404, {"error": "API route not found."})
         try:
             data = self.read_json()
             with LOCK:
+                sync_clock()
                 config = {**state["config"], **data}
                 config["outages"] = {**state["config"]["outages"], **(data.get("outages") or {})}
                 config["templates"] = {**state["config"]["templates"], **(data.get("templates") or {})}
@@ -395,6 +478,8 @@ class Handler(BaseHTTPRequestHandler):
         student["parentEmail"] = email
         student["studentPhone"] = str(data.get("studentPhone", "")).strip()
         student["stage"] = "app_activation"
+        student["appToken"] = new_token()
+        student["appTokenExpiresAt"] = plus_hours(state["virtualNow"], 168)
         student["stageStartedAt"] = state["virtualNow"]
         student["reminderCount"] = 0
         student["attention"] = False
@@ -457,22 +542,26 @@ class Handler(BaseHTTPRequestHandler):
         item = next((note for note in state["notifications"] if note["id"] == notification_id), None)
         if not item:
             return self.send_json(404, {"error": "Notification not found."})
+        if item["status"] != "failed":
+            return self.send_json(409, {"error": "Only failed notifications can be retried."})
         student = next((s for s in state["students"] if s["id"] == item["studentId"]), None)
-        item["attempts"] += 1
-        item["createdAt"] = state["virtualNow"]
-        if state["config"]["outages"].get(item["channel"].lower(), False):
-            item["status"] = "failed"
-            item["error"] = f"{item['channel']} provider is in simulated outage"
+        if not student:
+            return self.send_json(404, {"error": "Student not found."})
+        delivery = next_allowed_at(state["virtualNow"])
+        if parse_time(delivery) > parse_time(state["virtualNow"]):
+            item["status"] = "queued"
+            item["scheduledAt"] = delivery
+            item.pop("retryAt", None)
         else:
-            item["status"] = "delivered"
-            item["error"] = None
-        if student:
-            student["attention"] = any(note["studentId"] == student["id"] and note["status"] == "failed" for note in state["notifications"])
+            deliver_notification(state, student, item, delivery)
         save_state(state)
         return self.send_json(200, public_state())
 
     def serve_static(self, route: str) -> None:
-        relative = "index.html" if route == "/" else route.lstrip("/")
+        assets = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/styles.css": "styles.css"}
+        if route not in assets:
+            return self.send_json(404, {"error": "Not found."})
+        relative = assets[route]
         path = (ROOT / relative).resolve()
         if ROOT not in path.parents or not path.is_file():
             return self.send_json(404, {"error": "Not found."})
@@ -482,6 +571,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -491,11 +581,19 @@ def reminder_loop() -> None:
     while True:
         time.sleep(60)
         with LOCK:
-            if process_reminders():
-                save_state(state)
+            sync_clock()
+            save_state(state)
 
 
 def main() -> None:
+    global LIVE_CLOCK
+    LIVE_CLOCK = True
+    with LOCK:
+        if "clockUpdatedAt" not in state:
+            state["virtualNow"] = now_iso()
+            state["clockUpdatedAt"] = state["virtualNow"]
+        sync_clock()
+        save_state(state)
     threading.Thread(target=reminder_loop, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"Alcovia onboarding engine running at http://localhost:{PORT}", flush=True)
@@ -505,6 +603,9 @@ def main() -> None:
         print("Stopping Alcovia onboarding engine.", flush=True)
     finally:
         server.server_close()
+
+
+state = load_state()
 
 
 if __name__ == "__main__":

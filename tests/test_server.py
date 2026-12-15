@@ -36,6 +36,8 @@ class OnboardingHttpTests(unittest.TestCase):
 
     def request(self, method, path, data=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=3)
+        if method in {"POST", "PUT"} and data is None:
+            data = {}
         body = json.dumps(data).encode("utf-8") if data is not None else None
         headers = {"Content-Type": "application/json"} if body is not None else {}
         connection.request(method, path, body=body, headers=headers)
@@ -159,6 +161,23 @@ class OnboardingHttpTests(unittest.TestCase):
         self.assertIn(b'id="app"', page)
         self.assertEqual(self.request("GET", "/app.js")[0], 200)
         self.assertEqual(self.request("GET", "/styles.css")[0], 200)
+        self.assertEqual(self.request("GET", "/data/state.json")[0], 404)
+        self.assertEqual(self.request("GET", "/.git/config")[0], 404)
+
+    def test_initial_state_can_be_created_without_an_existing_store(self):
+        application.DATA_FILE.unlink(missing_ok=True)
+        fresh = application.load_state()
+        self.assertEqual(len(fresh["students"]), 3)
+        self.assertTrue(application.DATA_FILE.exists())
+
+    def test_notifications_wait_for_allowed_hours(self):
+        application.state["virtualNow"] = "2026-12-14T16:30:00.000Z"  # 10 PM IST
+        _, created = self.create_payment()
+        notes = created["state"]["notifications"]
+        self.assertTrue(all(n["status"] == "queued" for n in notes))
+        _, advanced = self.request("POST", "/api/clock/advance", {"hours": 10})
+        self.assertTrue(all(n["status"] == "delivered" for n in advanced["notifications"]))
+        self.assertTrue(all(n["deliveredAt"] == "2026-12-15T02:30:00.000Z" for n in advanced["notifications"]))
 
 
 if __name__ == "__main__":
