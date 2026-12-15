@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +67,17 @@ class RuntimeTest(unittest.TestCase):
                 duplicate = request("/api/payment", {"paymentId": "runtime-1", "name": "Runtime Student",
                     "parentName": "Parent", "parentEmail": "parent@example.com", "parentPhone": "+91 98765 43210"})
                 self.assertTrue(duplicate["duplicate"])
+                original_sample = next(s for s in state["students"] if s["name"] == "Kabir Iyer")
+                demo_student = next(s for s in state["students"] if s["id"] == student_id)
+                parse = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))
+                remaining = parse(demo_student["nextReminderAt"]) - parse(state["virtualNow"])
+                live = request("/api/clock/live", {})
+                self.assertEqual(live["clockMode"], "live")
+                self.assertLess(abs((parse(live["virtualNow"]) - datetime.now(timezone.utc)).total_seconds()), 5)
+                restored = next(s for s in live["students"] if s["id"] == student_id)
+                self.assertLess(abs(((parse(restored["nextReminderAt"]) - parse(live["virtualNow"])) - remaining).total_seconds()), 5)
+                sample = next(s for s in live["students"] if s["id"] == original_sample["id"])
+                self.assertEqual(sample["createdAt"], original_sample["createdAt"])
             finally:
                 process.terminate()
                 process.wait(timeout=10)

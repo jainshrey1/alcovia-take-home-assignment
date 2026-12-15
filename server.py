@@ -210,15 +210,73 @@ def sync_clock() -> None:
     if not LIVE_CLOCK:
         return
     wall = now_iso()
-    previous = state.get("clockUpdatedAt", wall)
-    elapsed = max(0, (parse_time(wall) - parse_time(previous)).total_seconds())
-    state["virtualNow"] = plus_hours(state["virtualNow"], elapsed / 3600)
+    if state.get("clockMode", "live") == "live":
+        state["virtualNow"] = wall
+    else:
+        previous = state.get("clockUpdatedAt", wall)
+        elapsed = max(0, (parse_time(wall) - parse_time(previous)).total_seconds())
+        state["virtualNow"] = plus_hours(state["virtualNow"], elapsed / 3600)
     state["clockUpdatedAt"] = wall
     changed = process_reminders(live=True)
     changed = process_engagement() or changed
     changed = process_outbox(live=True) or changed
     if changed:
         save_state(state)
+
+
+TIMESTAMP_KEYS = {"createdAt", "deliveredAt", "scheduledAt", "retryAt", "stageStartedAt",
+                  "parentTokenExpiresAt", "appTokenExpiresAt", "learningTokenExpiresAt",
+                  "nextReminderAt", "lastReminderAt", "firstLoginAt", "completedAt",
+                  "lastActivityAt", "lastStudyAt", "inactivityAlertAt", "dueAt", "studentAt", "at"}
+
+
+def record_demo_baseline(cutoff: str | None = None) -> None:
+    if state.get("clockMode") == "demo":
+        return
+    times = set()
+
+    def collect(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in TIMESTAMP_KEYS and isinstance(item, str):
+                    if cutoff is None or parse_time(item) <= parse_time(cutoff):
+                        times.add(item)
+                else:
+                    collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    collect(state["students"])
+    collect(state["notifications"])
+    state["clockBaselineTimes"] = sorted(times)
+    state["clockMode"] = "demo"
+
+
+def return_to_live_clock() -> None:
+    """Move demo-generated timestamps back while preserving pre-demo history."""
+    wall = now_iso()
+    offset = parse_time(wall) - parse_time(state["virtualNow"])
+    baseline = set(state.get("clockBaselineTimes", []))
+
+    def shift(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in TIMESTAMP_KEYS and isinstance(item, str) and item not in baseline:
+                    value[key] = (parse_time(item) + offset).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                else:
+                    shift(item)
+        elif isinstance(value, list):
+            for item in value:
+                shift(item)
+
+    if state.get("clockMode") == "demo":
+        shift(state["students"])
+        shift(state["notifications"])
+    state["virtualNow"] = wall
+    state["clockUpdatedAt"] = wall
+    state["clockMode"] = "live"
+    state.pop("clockBaselineTimes", None)
 
 
 def notify_parent_and_cro(student: dict, kind: str, subject: str, body: str, at: str | None = None) -> None:
@@ -407,7 +465,8 @@ def public_state() -> dict:
             safe["learningLink"] = f"http://localhost:{PORT}/?learn={student['learningToken']}"
             safe["learningComplete"] = bool(student.get("learning", {}).get("completedAt"))
         students.append(safe)
-    return {"config": state["config"], "students": students, "notifications": state["notifications"], "virtualNow": state["virtualNow"]}
+    return {"config": state["config"], "students": students, "notifications": state["notifications"],
+            "virtualNow": state["virtualNow"], "clockMode": state.get("clockMode", "live")}
 
 
 def student_by_token(field: str, token: str) -> dict | None:
@@ -516,6 +575,7 @@ class Handler(BaseHTTPRequestHandler):
                         hours = 0
                     if not 0 < hours <= 24 * 365:
                         return self.send_json(400, {"error": "Advance time by a positive number of hours."})
+                    record_demo_baseline()
                     state["virtualNow"] = plus_hours(state["virtualNow"], hours)
                     process_reminders()
                     process_engagement()
@@ -523,6 +583,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_state(state)
                     return self.send_json(200, public_state())
                 if route == "/api/clock/prepare-demo":
+                    record_demo_baseline()
                     local = parse_time(state["virtualNow"]).astimezone(IST)
                     target = local.replace(hour=18, minute=0, second=0, microsecond=0)
                     if target <= local:
@@ -531,6 +592,10 @@ class Handler(BaseHTTPRequestHandler):
                     process_reminders()
                     process_engagement()
                     process_outbox()
+                    save_state(state)
+                    return self.send_json(200, public_state())
+                if route == "/api/clock/live":
+                    return_to_live_clock()
                     save_state(state)
                     return self.send_json(200, public_state())
                 if route == "/api/config":
@@ -805,9 +870,21 @@ def main() -> None:
     global LIVE_CLOCK
     LIVE_CLOCK = True
     with LOCK:
-        if "clockUpdatedAt" not in state:
+        if "clockMode" not in state:
+            previous = state.get("clockUpdatedAt", state["virtualNow"])
+            offset = abs((parse_time(state["virtualNow"]) - parse_time(previous)).total_seconds())
+            if offset > 5 and state["students"]:
+                record_demo_baseline(cutoff=previous)
+            else:
+                state["clockMode"] = "live"
+        # Old empty demo stores can return to wall time without changing any records.
+        if not state["students"] and not state["notifications"]:
+            state["clockMode"] = "live"
+        if state["clockMode"] == "live":
             state["virtualNow"] = now_iso()
             state["clockUpdatedAt"] = state["virtualNow"]
+        elif "clockUpdatedAt" not in state:
+            state["clockUpdatedAt"] = now_iso()
         sync_clock()
         save_state(state)
     threading.Thread(target=reminder_loop, daemon=True).start()
